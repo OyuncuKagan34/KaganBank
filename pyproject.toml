@@ -1,0 +1,11 @@
+[project]
+name = "kaganbank"
+version = "0.1.0"
+dependencies = [
+    "flet==1.1.4",
+    "httpx"
+]
+
+[tool.flet.app]
+exclude = ["KBA"]
+
