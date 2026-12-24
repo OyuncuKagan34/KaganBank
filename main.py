@@ -15,7 +15,13 @@ from datetime import datetime
 # BURAYA SUPABASE PROJECT URL VE PUBLISHABLE KEY BİLGİLERİNİ YAPIŞTIR
 SUPABASE_URL = "https://uulfqjsuucsmpdylvtsx.supabase.co"
 SUPABASE_KEY = "sb_publishable_d83o5vo8dApvtodj7FVD9Q_9ZLkdLZf"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.4"
+CATBOX_API_URL = "https://catbox.moe/user/api.php"
+CHAT_EMOJIS = [
+    "😀", "😂", "😍", "🥳", "😎", "🤔", "😢", "😡",
+    "👍", "👎", "👏", "🙏", "❤️", "🔥", "🎉", "💯",
+    "🪙", "💎", "🏆", "🎮", "🚀", "✨", "🎵", "📎",
+]
 CARD_LINK_FILE = Path.home() / ".kaganbank_cards.json"
 CARD_APP_MARKER = "__CARD_APP__"
 CARD_TX_MARKER = "__CARD_TX__"
@@ -334,7 +340,120 @@ def fetch_chat_messages(room_type: str, username: str, partner_username: str = N
     return msgs, max_id
 
 
-def send_chat_message(room_type: str, sender: dict, text: str, partner_user: dict = None):
+def upload_to_catbox(file_name: str, file_bytes: bytes, mime_type: str = "application/octet-stream") -> tuple:
+    """Upload binary content to catbox.moe and return (url, error_msg)."""
+    if not file_bytes:
+        return None, "Boş dosya yüklenemez!"
+    if len(file_bytes) > 50 * 1024 * 1024:
+        return None, "Dosya boyutu 50 MB sınırını aşıyor!"
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.post(
+                CATBOX_API_URL,
+                data={"reqtype": "fileupload"},
+                files={"fileToUpload": (file_name, file_bytes, mime_type)},
+            )
+        txt = resp.text.strip()
+        if resp.status_code == 200 and txt.startswith("http"):
+            return txt, ""
+        return None, f"Catbox yükleme hatası (HTTP {resp.status_code}): {txt[:120]}"
+    except Exception as exc:
+        return None, f"Catbox bağlantı hatası: {exc}"
+
+
+def format_file_size(num_bytes: int) -> str:
+    n = max(0, int(num_bytes or 0))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
+class WindowsVoiceRecorder:
+    """Lightweight Windows MCI microphone recorder using built-in winmm.dll."""
+    def __init__(self):
+        self.alias = "kagan_voice_rec"
+        self.recording = False
+        self.tmp_path = None
+
+    def is_supported(self) -> bool:
+        return sys.platform.startswith("win") or os.name == "nt"
+
+    def _mci(self, cmd: str) -> tuple:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(256)
+        rc = ctypes.windll.winmm.mciSendStringW(cmd, buf, 255, 0)
+        return rc, buf.value
+
+    def start(self) -> tuple:
+        if not self.is_supported():
+            return False, "Dahili mikrofon kaydı yalnızca Windows'ta desteklenir; mobilde ses dosyası seçebilirsiniz."
+        if self.recording:
+            self.cancel()
+        import tempfile
+        fd, p = tempfile.mkstemp(prefix="kb_voice_", suffix=".wav")
+        os.close(fd)
+        self.tmp_path = p
+        rc1, _ = self._mci(f"open new type waveaudio alias {self.alias}")
+        if rc1 != 0:
+            self.cancel()
+            return False, "Mikrofon açılamadı! Ses giriş cihazınızı kontrol edin."
+        self._mci(f"set {self.alias} time format ms bitspersample 16 channels 1 samplespersec 16000")
+        rc2, _ = self._mci(f"record {self.alias}")
+        if rc2 != 0:
+            self.cancel()
+            return False, "Ses kaydı başlatılamadı!"
+        self.recording = True
+        return True, ""
+
+    def stop_bytes(self) -> tuple:
+        if not self.recording or not self.tmp_path:
+            return None, "Aktif kayıt bulunamadı!"
+        try:
+            self._mci(f"stop {self.alias}")
+            rc_save, _ = self._mci(f'save {self.alias} "{self.tmp_path}"')
+            self._mci(f"close {self.alias}")
+            self.recording = False
+            if rc_save != 0 or not Path(self.tmp_path).exists():
+                return None, "Ses kaydı dosyaya yazılamadı!"
+            raw = Path(self.tmp_path).read_bytes()
+            return raw, Path(self.tmp_path).name
+        except Exception as exc:
+            return None, f"Ses kaydı hatası: {exc}"
+        finally:
+            try:
+                if self.tmp_path and Path(self.tmp_path).exists():
+                    Path(self.tmp_path).unlink()
+            except Exception:
+                pass
+            self.tmp_path = None
+
+    def cancel(self):
+        try:
+            if self.is_supported():
+                self._mci(f"close {self.alias}")
+        except Exception:
+            pass
+        self.recording = False
+        if self.tmp_path:
+            try:
+                Path(self.tmp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            self.tmp_path = None
+
+
+def send_chat_message(
+    room_type: str,
+    sender: dict,
+    text: str = "",
+    partner_user: dict = None,
+    msg_type: str = "text",
+    file_url: str = "",
+    file_name: str = "",
+    file_size: int = 0,
+):
     room_id = "global" if room_type == "global" else make_dm_room_id(sender["username"], partner_user["username"])
     marker = CHAT_GLOBAL_MARKER if room_type == "global" else CHAT_DM_MARKER
     payload = {
@@ -342,7 +461,11 @@ def send_chat_message(room_type: str, sender: dict, text: str, partner_user: dic
         "sender": sender["username"],
         "sender_cid": sender.get("customer_id", ""),
         "receiver": partner_user["username"] if partner_user else "",
-        "text": text,
+        "msg_type": msg_type or "text",
+        "text": text or "",
+        "file_url": file_url or "",
+        "file_name": file_name or "",
+        "file_size": int(file_size or 0),
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
     return sb_request("duty_logs", "POST", {
@@ -794,6 +917,8 @@ def fetch_leaderboard_data() -> dict:
     for u in users:
         if u.get("is_banned"):
             continue
+        if str(u.get("customer_id", "")).upper().startswith("GUEST-") or u.get("rank") == "Misafir":
+            continue
         uname = u.get("username", "")
         total_bal = round(float(u.get("balance", 0.0) or 0.0) + extra_bal_by_user.get(uname, 0.0), 2)
         r_name = u.get("rank") or "Yeni Kullanıcı"
@@ -857,8 +982,10 @@ def main(page: ft.Page):
     page.scroll = ft.ScrollMode.AUTO
 
     file_picker = ft.FilePicker()
+    url_launcher = ft.UrlLauncher()
     if hasattr(page, "services") and isinstance(page.services, list):
         page.services.append(file_picker)
+        page.services.append(url_launcher)
 
     state = {
         "user": None,
@@ -996,6 +1123,8 @@ def main(page: ft.Page):
         target_u = targets[0]
         if target_u["username"] == user["username"]:
             return False, "Kendinize para gönderemezsiniz!"
+        if str(target_u.get("customer_id", "")).upper().startswith("GUEST-"):
+            return False, "Misafir hesaplara (GUEST-) KağanCoin gönderilemez!"
 
         if is_primary:
             update_user_db({"balance": max(0.0, round(float(user["balance"]) - amt, 6))})
@@ -1900,9 +2029,16 @@ def main(page: ft.Page):
         room_id = "global" if room_type == "global" else make_dm_room_id(user["username"], partner_user["username"])
         title = "Tüm KağanBank Sohbeti" if room_type == "global" else f"{partner_user['username']} ({partner_user.get('customer_id', '')})"
 
-        msg_list_col = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO, height=340)
-        msg_input = ft.TextField(label="Mesajınız (sadece metin)", expand=True, multiline=False)
+        msg_list_col = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO, height=320)
+        msg_input = ft.TextField(label="Mesajınız (Metin veya Emoji)", expand=True, multiline=False)
         latest_max_id = [0]
+        recorder = WindowsVoiceRecorder()
+
+        async def launch_media_url(url: str):
+            try:
+                await url_launcher.launch_url(url)
+            except Exception as exc:
+                show_snack(f"Bağlantı açılamadı: {exc}")
 
         def load_messages():
             msg_list_col.controls.clear()
@@ -1919,17 +2055,47 @@ def main(page: ft.Page):
             else:
                 for m in msgs:
                     is_me = m.get("sender") == user["username"]
-                    sender_lbl = "Siz" if is_me else f"{m.get('sender', '?')} ({m.get('sender_cid', '')})"
+                    scid = str(m.get("sender_cid", "") or "")
+                    guest_tag = " [Misafir]" if scid.upper().startswith("GUEST-") else ""
+                    sender_lbl = "Siz" if is_me else f"{m.get('sender', '?')}{guest_tag} ({scid})"
+                    mtype = m.get("msg_type", "text")
+                    body_controls = [
+                        ft.Text(sender_lbl, size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_200 if is_me else ft.Colors.CYAN_200),
+                    ]
+                    if mtype == "audio" and m.get("file_url"):
+                        furl = m["file_url"]
+                        fname = m.get("file_name") or "ses_mesaji.wav"
+                        fsize = format_file_size(m.get("file_size", 0))
+                        body_controls.append(
+                            ft.Row([
+                                ft.Icon(ft.Icons.GRAPHIC_EQ, color=ft.Colors.GREEN_300, size=18),
+                                ft.Text(f"Ses: {fname} ({fsize})", size=12, expand=True),
+                                ft.Button("Dinle / Aç", icon=ft.Icons.PLAY_ARROW, on_click=lambda _, u=furl: page.run_task(launch_media_url, u)),
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+                        )
+                    elif mtype == "file" and m.get("file_url"):
+                        furl = m["file_url"]
+                        fname = m.get("file_name") or "dosya"
+                        fsize = format_file_size(m.get("file_size", 0))
+                        body_controls.append(
+                            ft.Row([
+                                ft.Icon(ft.Icons.INSERT_DRIVE_FILE, color=ft.Colors.ORANGE_300, size=18),
+                                ft.Text(f"{fname} ({fsize})", size=12, expand=True),
+                                ft.Button("İndir / Aç", icon=ft.Icons.OPEN_IN_NEW, on_click=lambda _, u=furl: page.run_task(launch_media_url, u)),
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+                        )
+                    if m.get("text"):
+                        txt_val = str(m["text"])
+                        is_big_emoji = (mtype == "emoji") or (len(txt_val) <= 4 and any(ch in CHAT_EMOJIS for ch in txt_val))
+                        body_controls.append(ft.Text(txt_val, size=24 if is_big_emoji else 14))
+                    body_controls.append(ft.Text(m.get("created_at", ""), size=10, color=ft.Colors.GREY_400))
+
                     bubble = ft.Container(
-                        content=ft.Column([
-                            ft.Text(sender_lbl, size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_200 if is_me else ft.Colors.CYAN_200),
-                            ft.Text(m.get("text", ""), size=14),
-                            ft.Text(m.get("created_at", ""), size=10, color=ft.Colors.GREY_400),
-                        ], spacing=2),
+                        content=ft.Column(body_controls, spacing=4),
                         padding=10,
                         border_radius=10,
                         bgcolor=ft.Colors.BLUE_GREY_800 if is_me else ft.Colors.SURFACE_CONTAINER_HIGHEST,
-                        width=290,
+                        width=300,
                     )
                     msg_list_col.controls.append(
                         ft.Row([bubble], alignment=ft.MainAxisAlignment.END if is_me else ft.MainAxisAlignment.START)
@@ -1940,11 +2106,164 @@ def main(page: ft.Page):
             txt = (msg_input.value or "").strip()
             if not txt:
                 return
-            send_chat_message(room_type, user, txt, partner_user)
+            mtype = "emoji" if (len(txt) <= 4 and all(ch in CHAT_EMOJIS or ch.isspace() for ch in txt)) else "text"
+            send_chat_message(room_type, user, txt, partner_user, msg_type=mtype)
             if room_type == "dm" and partner_user:
                 record_opened_dm(user["username"], partner_user)
             msg_input.value = ""
             load_messages()
+
+        def open_emoji_dialog(_):
+            def on_emoji_click(em: str, send_now: bool):
+                if send_now:
+                    page.pop_dialog()
+                    send_chat_message(room_type, user, em, partner_user, msg_type="emoji")
+                    if room_type == "dm" and partner_user:
+                        record_opened_dm(user["username"], partner_user)
+                    load_messages()
+                else:
+                    msg_input.value = (msg_input.value or "") + em
+                    page.pop_dialog()
+                    page.update()
+
+            quick_send_sw = ft.Switch(label="Tıklayınca hemen gönder", value=True)
+            emoji_btns = [
+                ft.TextButton(em, on_click=lambda _, e_ch=em: on_emoji_click(e_ch, bool(quick_send_sw.value)))
+                for em in CHAT_EMOJIS
+            ]
+            dlg = ft.AlertDialog(
+                title=ft.Text("Emoji Seç"),
+                content=ft.Column([
+                    quick_send_sw,
+                    ft.Row(emoji_btns, wrap=True, width=290),
+                ], tight=True, scroll=ft.ScrollMode.AUTO, height=260),
+                actions=[ft.TextButton("Kapat", on_click=lambda _: page.pop_dialog())],
+            )
+            page.show_dialog(dlg)
+
+        async def handle_pick_and_send_file(_):
+            try:
+                files = await file_picker.pick_files(
+                    dialog_title="Sohbete Gönderilecek Dosyayı Seç",
+                    file_type=ft.FilePickerFileType.ANY,
+                    with_data=True,
+                )
+            except Exception as exc:
+                show_snack(f"Dosya seçici açılamadı: {exc}")
+                return
+            if not files:
+                return
+            f = files[0]
+            raw = getattr(f, "bytes", None)
+            if not raw and getattr(f, "path", None):
+                raw = Path(f.path).read_bytes()
+            if not raw:
+                show_snack("Seçilen dosya okunamadı!")
+                return
+            fname = getattr(f, "name", None) or "dosya"
+            show_snack(f"'{fname}' catbox.moe sunucusuna yükleniyor...", ft.Colors.BLUE_700)
+            url, err = upload_to_catbox(fname, raw)
+            if not url:
+                show_snack(err)
+                return
+            send_chat_message(room_type, user, msg_input.value or "", partner_user, msg_type="file", file_url=url, file_name=fname, file_size=len(raw))
+            if room_type == "dm" and partner_user:
+                record_opened_dm(user["username"], partner_user)
+            msg_input.value = ""
+            show_snack("Dosya gönderildi!", ft.Colors.GREEN_600)
+            load_messages()
+
+        def open_voice_dialog(_):
+            rec_status = ft.Text(
+                "Bilgisayarda mikrofondan kaydedebilir veya ses dosyası seçebilirsiniz." if recorder.is_supported() else "Telefondan bir ses dosyası / kayıt seçip gönderebilirsiniz.",
+                size=12,
+                color=ft.Colors.GREY_300,
+            )
+            start_btn = ft.Button("Kaydı Başlat", icon=ft.Icons.MIC, visible=recorder.is_supported())
+            stop_btn = ft.Button("Durdur ve Gönder", icon=ft.Icons.STOP_CIRCLE, bgcolor=ft.Colors.RED_700, visible=False)
+
+            def start_rec(_):
+                ok, err = recorder.start()
+                if not ok:
+                    show_snack(err)
+                    return
+                start_btn.visible = False
+                stop_btn.visible = True
+                rec_status.value = "🔴 Kayıt yapılıyor... Bitince 'Durdur ve Gönder'e basın."
+                rec_status.color = ft.Colors.RED_300
+                page.update()
+
+            def stop_and_send(_):
+                raw, fname_or_err = recorder.stop_bytes()
+                if not raw:
+                    show_snack(fname_or_err)
+                    page.pop_dialog()
+                    return
+                page.pop_dialog()
+                show_snack("Ses kaydı catbox.moe'ye yükleniyor...", ft.Colors.BLUE_700)
+                url, err = upload_to_catbox(fname_or_err, raw, "audio/wav")
+                if not url:
+                    show_snack(err)
+                    return
+                send_chat_message(room_type, user, msg_input.value or "", partner_user, msg_type="audio", file_url=url, file_name=fname_or_err, file_size=len(raw))
+                if room_type == "dm" and partner_user:
+                    record_opened_dm(user["username"], partner_user)
+                msg_input.value = ""
+                show_snack("Ses mesajı gönderildi!", ft.Colors.GREEN_600)
+                load_messages()
+
+            async def pick_audio_file(_):
+                try:
+                    files = await file_picker.pick_files(
+                        dialog_title="Gönderilecek Ses Dosyasını Seç",
+                        file_type=ft.FilePickerFileType.AUDIO,
+                        with_data=True,
+                    )
+                except Exception as exc:
+                    show_snack(f"Ses seçici açılamadı: {exc}")
+                    return
+                if not files:
+                    return
+                f = files[0]
+                raw = getattr(f, "bytes", None)
+                if not raw and getattr(f, "path", None):
+                    raw = Path(f.path).read_bytes()
+                if not raw:
+                    show_snack("Ses dosyası okunamadı!")
+                    return
+                fname = getattr(f, "name", None) or "ses.mp3"
+                page.pop_dialog()
+                show_snack(f"'{fname}' catbox.moe'ye yükleniyor...", ft.Colors.BLUE_700)
+                url, err = upload_to_catbox(fname, raw, "audio/mpeg")
+                if not url:
+                    show_snack(err)
+                    return
+                send_chat_message(room_type, user, msg_input.value or "", partner_user, msg_type="audio", file_url=url, file_name=fname, file_size=len(raw))
+                if room_type == "dm" and partner_user:
+                    record_opened_dm(user["username"], partner_user)
+                msg_input.value = ""
+                show_snack("Ses dosyası gönderildi!", ft.Colors.GREEN_600)
+                load_messages()
+
+            start_btn.on_click = start_rec
+            stop_btn.on_click = stop_and_send
+
+            def close_voice(_):
+                recorder.cancel()
+                page.pop_dialog()
+
+            dlg = ft.AlertDialog(
+                title=ft.Text("Ses Mesajı Gönder (Catbox)"),
+                content=ft.Column([
+                    rec_status,
+                    start_btn,
+                    stop_btn,
+                    ft.Divider(),
+                    ft.OutlinedButton("Ses Dosyası Seç", icon=ft.Icons.AUDIO_FILE, on_click=pick_audio_file),
+                ], tight=True),
+                actions=[ft.TextButton("İptal", on_click=close_voice)],
+            )
+            page.show_dialog(dlg)
 
         def handle_clear_chat(_):
             row_id, meta = get_chat_meta(user["username"])
@@ -2017,6 +2336,9 @@ def main(page: ft.Page):
                     border_radius=10,
                 ),
                 ft.Row([
+                    ft.IconButton(icon=ft.Icons.EMOJI_EMOTIONS, icon_color=ft.Colors.YELLOW_400, tooltip="Emoji", on_click=open_emoji_dialog),
+                    ft.IconButton(icon=ft.Icons.MIC, icon_color=ft.Colors.GREEN_400, tooltip="Ses Gönder", on_click=open_voice_dialog),
+                    ft.IconButton(icon=ft.Icons.ATTACH_FILE, icon_color=ft.Colors.CYAN_300, tooltip="Dosya Gönder", on_click=handle_pick_and_send_file),
                     msg_input,
                     ft.IconButton(icon=ft.Icons.SEND, icon_color=ft.Colors.AMBER, tooltip="Gönder", on_click=handle_send),
                 ], width=360),
@@ -2028,7 +2350,7 @@ def main(page: ft.Page):
     def view_chat_dm_lookup():
         page.clean()
         user = refresh_user()
-        cid_input = ft.TextField(label="Kişinin Müşteri Numarası (Örn: KB-123456)", width=300)
+        cid_input = ft.TextField(label="Kişinin Müşteri Numarası (Örn: KB-123456 veya GUEST-000000)", width=300)
 
         def open_dm(_):
             cid_clean = (cid_input.value or "").strip().upper()
